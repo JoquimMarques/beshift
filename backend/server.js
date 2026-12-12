@@ -83,13 +83,36 @@ const ownsLink = (req, linkData) => !!linkData && req.user.ownerIds.includes(lin
 
 // Bots de pré-visualização (WhatsApp, Facebook, Telegram, etc.) e crawlers.
 // Estes pedidos recebem o redirect normalmente, mas não contam como clique.
-const BOT_UA_REGEX = /whatsapp|facebookexternalhit|facebot|twitterbot|telegrambot|linkedinbot|slackbot|discordbot|skypeuripreview|pinterest|redditbot|applebot|googlebot|bingbot|yandex|duckduckbot|baiduspider|petalbot|embedly|quora link preview|outbrain|vkshare|w3c_validator|snapchat|iframely|curl\/|wget\/|python-requests|go-http-client|headlesschrome|bot\b|crawler|spider|preview/i;
+// Nomes conhecidos de bots (crawlers, pré-visualizações de redes sociais,
+// ferramentas de monitorização, clientes HTTP não-browser, scanners, IA).
+const BOT_NAMED_REGEX = /whatsapp|facebookexternalhit|facebot|facebookcatalog|twitterbot|telegrambot|linkedinbot|slackbot|discordbot|skypeuripreview|pinterest|redditbot|applebot|googlebot|bingbot|yandex|duckduckbot|baiduspider|petalbot|bytespider|embedly|quora link preview|outbrain|vkshare|w3c_validator|snapchat|iframely|semrushbot|ahrefsbot|mj12bot|dotbot|gptbot|ccbot|claudebot|perplexitybot|amazonbot|ia_archiver|archive\.org_bot|uptimerobot|pingdom|lighthouse|zgrab|shodan|censys|masscan|nmap|python-requests|python-urllib|go-http-client|okhttp|axios|node-fetch|libwww-perl|postmanruntime|insomnia|scrapy|phantomjs|selenium|puppeteer|playwright|headlesschrome|curl\/|wget\//i;
 
-const isBotRequest = (req) => {
-  if (req.method === 'HEAD') return true;
+// Fallback genérico para bots desconhecidos ("MyBot/1.0", "crawler"...). Exige
+// uma fronteira ou um separador depois de "bot" para não apanhar marcas
+// legítimas que contêm "bot" (ex.: telemóveis CUBOT).
+const BOT_GENERIC_REGEX = /\b(bot|crawler|spider|scraper)\b|bot[/;)\d]|crawl/i;
+
+const botNameFromUa = (ua) => {
+  if (!ua) return 'Sem user-agent';
+  const named = ua.match(/(googlebot|bingbot|whatsapp|facebookexternalhit|facebot|twitterbot|telegrambot|linkedinbot|slackbot|discordbot|gptbot|claudebot|ccbot|perplexitybot|applebot|yandex|duckduckbot|baiduspider|petalbot|bytespider|semrushbot|ahrefsbot|uptimerobot|pingdom|lighthouse|python-requests|okhttp|axios|curl|wget|headlesschrome)/i);
+  if (named) return named[1];
+  const first = ua.match(/^([A-Za-z0-9_.\-]+)/);
+  return first ? first[1] : 'Bot';
+};
+
+// Devolve null se for uma pessoa, ou o motivo se for bot.
+const botReasonOf = (req) => {
+  if (req.method === 'HEAD') return 'Pedido HEAD';
+
+  // Prefetch / prerender / preview do browser: não é uma leitura real.
+  const purpose = [req.headers['purpose'], req.headers['x-purpose'], req.headers['sec-purpose']]
+    .filter(Boolean).join(' ').toLowerCase();
+  if (/prefetch|prerender|preview/.test(purpose)) return 'Prefetch do browser';
+
   const ua = req.headers['user-agent'];
-  if (!ua) return true; // browsers reais enviam sempre User-Agent
-  return BOT_UA_REGEX.test(ua);
+  if (!ua) return 'Sem user-agent'; // browsers reais enviam sempre User-Agent
+  if (BOT_NAMED_REGEX.test(ua) || BOT_GENERIC_REGEX.test(ua)) return botNameFromUa(ua);
+  return null;
 };
 
 const isPrivateIp = (ip) =>
@@ -194,8 +217,22 @@ app.get('/:shortId', async (req, res) => {
     const linkData = doc.data();
 
     // Bots de pré-visualização (WhatsApp, Facebook, ...) e pedidos HEAD
-    // recebem o redirect mas não contam como clique.
-    if (isBotRequest(req)) {
+    // recebem o redirect mas não contam como clique. Ficam registados à
+    // parte (botViews) só para se ver a diferença nas estatísticas.
+    const botReason = botReasonOf(req);
+    if (botReason) {
+      try {
+        await Promise.all([
+          linkRef.collection('botViews').doc().set({
+            timestamp: admin.firestore.FieldValue.serverTimestamp(),
+            userAgent: (req.headers['user-agent'] || '').slice(0, 300),
+            reason: botReason,
+          }),
+          linkRef.update({ botClicks: admin.firestore.FieldValue.increment(1) }),
+        ]);
+      } catch (e) {
+        console.warn('Não foi possível registar o acesso do bot:', e.message);
+      }
       return res.redirect(linkData.originalUrl);
     }
 
@@ -368,10 +405,28 @@ app.get('/api/stats/:shortId', authenticate, async (req, res) => {
         });
     });
 
+    // Acessos de bots (registados à parte, não contam como cliques de pessoas)
+    const botViews = [];
+    try {
+        const botsSnapshot = await linkRef.collection('botViews').get();
+        botsSnapshot.forEach(doc => {
+            const data = doc.data();
+            botViews.push({
+                reason: data.reason || 'Bot',
+                userAgent: data.userAgent || null,
+                timestamp: data.timestamp ? data.timestamp.toDate() : new Date()
+            });
+        });
+    } catch (e) {
+        // coleção ainda vazia / inexistente: sem bots registados
+        console.warn('Sem acessos de bots:', e.message);
+    }
+
     // Ordenar em memória (mais recentes primeiro) para evitar erro de index
     views.sort((a, b) => b.timestamp - a.timestamp);
+    botViews.sort((a, b) => b.timestamp - a.timestamp);
 
-    res.json({ views });
+    res.json({ views, botViews });
   } catch (error) {
     console.error("Erro ao buscar detalhes:", error);
     res.status(500).json({ error: 'Erro no Servidor' });
@@ -392,6 +447,7 @@ app.get('/api/stats', authenticate, async (req, res) => {
         shortId: data.shortId,
         originalUrl: data.originalUrl,
         clicks: data.clicks,
+        botClicks: data.botClicks || 0,
         createdAt: data.createdAt ? data.createdAt.toDate() : new Date()
       });
     });
