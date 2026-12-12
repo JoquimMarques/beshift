@@ -115,6 +115,70 @@ const botReasonOf = (req) => {
   return null;
 };
 
+// ---------------------------------------------------------------------------
+// Verificações adicionais (conservadoras): só MARCAM acessos suspeitos nas
+// estatísticas, nunca bloqueiam o redirecionamento nem o servidor.
+// ---------------------------------------------------------------------------
+
+// Limite simples por IP: uma pessoa não abre o mesmo link 120 vezes por minuto.
+// IPs partilhados (escritório, operadora móvel) continuam a passar abaixo disto.
+const RATE_WINDOW_MS = 60 * 1000;
+const RATE_MAX = 120;
+const rateHits = new Map(); // ip -> [timestamps]
+
+const isRateLimited = (ip) => {
+  if (!ip) return false;
+  const now = Date.now();
+  const recent = (rateHits.get(ip) || []).filter((t) => now - t < RATE_WINDOW_MS);
+  recent.push(now);
+  rateHits.set(ip, recent);
+  if (rateHits.size > 5000) rateHits.delete(rateHits.keys().next().value);
+  return recent.length > RATE_MAX;
+};
+
+// Googlebot/Bingbot devem vir das gamas da Google/Microsoft. Se o User-Agent
+// diz que é Googlebot mas o IP não resolve para *.googlebot.com / *.google.com
+// (com a verificação inversa), é um bot a fazer-se passar por outro.
+const dns = require('dns').promises;
+const searchBotCheck = new Map(); // ip -> { ok, ts }
+const SEARCH_BOT_TTL_MS = 6 * 60 * 60 * 1000;
+
+const withTimeout = (promise, ms) =>
+  Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve(null), ms))]);
+
+const reverseMatches = async (ip, domains) => {
+  const hosts = await withTimeout(dns.reverse(ip).catch(() => []), 1500);
+  if (!hosts) return false;
+  for (const host of hosts) {
+    if (!domains.some((d) => host.endsWith(d))) continue;
+    const addrs = await withTimeout(dns.resolve4(host).catch(() => []), 1500);
+    if (addrs && addrs.includes(ip)) return true;
+  }
+  return false;
+};
+
+const isRealSearchBot = async (ip, ua) => {
+  const isGoogle = /googlebot/i.test(ua || '');
+  const isBing = /bingbot/i.test(ua || '');
+  if (!isGoogle && !isBing) return true;
+  if (!ip || isPrivateIp(ip)) return true;
+
+  const cached = searchBotCheck.get(ip);
+  if (cached && Date.now() - cached.ts < SEARCH_BOT_TTL_MS) return cached.ok;
+
+  const ok = await reverseMatches(ip, isGoogle ? ['googlebot.com', 'google.com'] : ['search.msn.com']);
+  searchBotCheck.set(ip, { ok, ts: Date.now() });
+  return ok;
+};
+
+// Devolve o motivo suspeito (ou null). Nunca bloqueia, só classifica.
+const suspiciousReasonOf = async (req, ip) => {
+  const ua = req.headers['user-agent'] || '';
+  if (!(await isRealSearchBot(ip, ua))) return 'Falso Googlebot/Bingbot';
+  if (isRateLimited(ip)) return 'Muitos pedidos por minuto';
+  return null;
+};
+
 const isPrivateIp = (ip) =>
   /^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|::1$|fc|fd|fe80)/i.test(ip);
 
@@ -194,6 +258,22 @@ app.get('/health', (req, res) => {
   res.json({ status: 'OK' });
 });
 
+// Registo de um acesso marcado como bot/suspeito (nunca conta como clique de pessoa).
+const recordBotView = async (linkRef, req, reason) => {
+  try {
+    await Promise.all([
+      linkRef.collection('botViews').doc().set({
+        timestamp: admin.firestore.FieldValue.serverTimestamp(),
+        userAgent: (req.headers['user-agent'] || '').slice(0, 300),
+        reason,
+      }),
+      linkRef.update({ botClicks: admin.firestore.FieldValue.increment(1) }),
+    ]);
+  } catch (e) {
+    console.warn('Não foi possível registar o acesso do bot:', e.message);
+  }
+};
+
 // Endpoint de Redirecionamento
 app.get('/:shortId', async (req, res) => {
   if (!db) return res.status(500).send('Banco de dados não inicializado');
@@ -221,18 +301,7 @@ app.get('/:shortId', async (req, res) => {
     // parte (botViews) só para se ver a diferença nas estatísticas.
     const botReason = botReasonOf(req);
     if (botReason) {
-      try {
-        await Promise.all([
-          linkRef.collection('botViews').doc().set({
-            timestamp: admin.firestore.FieldValue.serverTimestamp(),
-            userAgent: (req.headers['user-agent'] || '').slice(0, 300),
-            reason: botReason,
-          }),
-          linkRef.update({ botClicks: admin.firestore.FieldValue.increment(1) }),
-        ]);
-      } catch (e) {
-        console.warn('Não foi possível registar o acesso do bot:', e.message);
-      }
+      await recordBotView(linkRef, req, botReason);
       return res.redirect(linkData.originalUrl);
     }
 
@@ -240,6 +309,14 @@ app.get('/:shortId', async (req, res) => {
     let ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
     if (ip && ip.includes(',')) ip = ip.split(',')[0].trim();
     if (ip && ip.startsWith('::ffff:')) ip = ip.slice(7);
+
+    // Verificações adicionais (conservadoras): se suspeito, marca à parte e
+    // redireciona na mesma. Nunca bloqueia o acesso.
+    const suspicious = await suspiciousReasonOf(req, ip);
+    if (suspicious) {
+      await recordBotView(linkRef, req, suspicious);
+      return res.redirect(linkData.originalUrl);
+    }
 
     let country = 'Desconhecido';
     let countryCode = null;
