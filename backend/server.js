@@ -37,7 +37,14 @@ try {
   console.warn("Certifique-se de que FIREBASE_SERVICE_ACCOUNT está definido no .env ou que serviceAccountKey.json existe.");
 }
 
-const db = admin.firestore ? admin.firestore() : null;
+// Nunca deixar uma falha do Firebase impedir o servidor de abrir a porta:
+// sem base de dados as rotas respondem 500, mas o serviço continua de pé.
+let db = null;
+try {
+  db = admin.apps.length && admin.firestore ? admin.firestore() : null;
+} catch (error) {
+  console.warn('⚠️ Firestore indisponível:', error.message);
+}
 
 // Middleware de Autenticação (Firebase OU sessão NeuroQR sem conta)
 //
@@ -748,6 +755,7 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`Backend do Beshift rodando na porta ${PORT}`);
+// 0.0.0.0 é o que o Render (e outros hosts) espera para detetar a porta.
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`Backend do Beshift rodando na porta ${PORT} (0.0.0.0)`);
 });
