@@ -2,7 +2,6 @@ const express = require('express');
 const cors = require('cors');
 const { nanoid } = require('nanoid');
 const admin = require('firebase-admin');
-const geoip = require('geoip-lite');
 const Stripe = require('stripe');
 require('dotenv').config();
 
@@ -225,6 +224,14 @@ const lookupCountryExternal = async (ip) => {
   }
 };
 
+// geoip-lite carrega uma base de dados grande para memória. Carregar só no
+// primeiro lookup evita gastar memória no arranque (instâncias pequenas no Render).
+let geoip = null;
+const getGeoip = () => {
+  if (!geoip) geoip = require('geoip-lite');
+  return geoip;
+};
+
 // Devolve o código ISO-3166 (ex.: 'AO') ou null
 const lookupCountryCode = async (ip) => {
   if (!ip || isPrivateIp(ip)) return null;
@@ -232,7 +239,7 @@ const lookupCountryCode = async (ip) => {
   const cached = cacheGet(ip);
   if (cached !== undefined) return cached;
 
-  const geo = geoip.lookup(ip);
+  const geo = getGeoip().lookup(ip);
   if (geo && geo.country) {
     cacheSet(ip, geo.country);
     return geo.country;
@@ -752,6 +759,16 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
     // 500 faz o Stripe tentar outra vez mais tarde
     res.status(500).send('Erro interno');
   }
+});
+
+// Registar crashes no log antes de o processo morrer (sem isto, um erro
+// assíncrono faz o Render reiniciar o serviço sem qualquer mensagem).
+process.on('uncaughtException', (err) => {
+  console.error('uncaughtException:', err);
+  process.exit(1);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('unhandledRejection:', reason);
 });
 
 const PORT = process.env.PORT || 3000;
